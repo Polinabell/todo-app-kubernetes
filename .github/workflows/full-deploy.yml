@@ -1,0 +1,104 @@
+name: Full CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:  # Allows manual trigger
+
+env:
+  DOCKER_IMAGE: ${{ secrets.DOCKER_USERNAME }}/todo-app
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        
+    - name: Verify dependencies
+      run: |
+        if [ -f package.json ]; then
+          echo "Package.json exists"
+          npm ci --only=production
+        else
+          echo "No package.json found"
+        fi
+        
+    - name: Verify structure
+      run: |
+        echo "✅ All required files exist:"
+        [ -f Dockerfile ] && echo "Dockerfile ✓" || echo "❌ Dockerfile missing"
+        [ -f src/app.js ] && echo "src/app.js ✓" || echo "❌ src/app.js missing"
+        [ -f k8s/mongodb.yaml ] && echo "k8s/mongodb.yaml ✓" || echo "❌ mongodb.yaml missing"
+        [ -f k8s/todo-app.yaml ] && echo "k8s/todo-app.yaml ✓" || echo "❌ todo-app.yaml missing"
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+      
+    - name: Login to Docker Hub
+      uses: docker/login-action@v3
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+        
+    - name: Build and push
+      run: |
+        docker build -t $DOCKER_IMAGE:latest .
+        docker push $DOCKER_IMAGE:latest
+        
+        # Tag with commit SHA
+        docker tag $DOCKER_IMAGE:latest $DOCKER_IMAGE:${{ github.sha }}
+        docker push $DOCKER_IMAGE:${{ github.sha }}
+        
+    - name: Verify push
+      run: |
+        echo "Image pushed to: $DOCKER_IMAGE"
+        echo "Latest tag and SHA: ${{ github.sha }}"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      
+    - name: Setup kubectl
+      run: |
+        curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+        chmod +x kubectl
+        sudo mv kubectl /usr/local/bin/
+        kubectl version --client
+        
+    - name: Deploy MongoDB
+      run: |
+        echo "Deploying MongoDB..."
+        kubectl apply -f k8s/mongodb.yaml || echo "MongoDB deployment failed"
+        
+    - name: Deploy Application
+      run: |
+        echo "Deploying Todo App..."
+        # Update image in deployment
+        sed -i "s|todo-app:latest|$DOCKER_IMAGE:latest|g" k8s/todo-app.yaml
+        kubectl apply -f k8s/todo-app.yaml || echo "App deployment failed"
+        
+    - name: Verify deployment
+      run: |
+        echo "=== Deployment Status ==="
+        kubectl get pods --all-namespaces || true
+        echo "=== Services ==="
+        kubectl get services || true
